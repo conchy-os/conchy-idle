@@ -190,8 +190,7 @@ mod tests {
 while [ $# -gt 0 ] && [ "$1" != "--ready-fd" ]; do shift; done
 fd="${2:?missing ready fd}"
 sleep 0.05
-printf 'READY=1\n' >&"$fd"
-eval "exec $fd>&-"
+printf 'READY=1\n' > "/proc/self/fd/$fd"
 sleep 5
 "#;
         let mut mgr = LockerManager::with_command(

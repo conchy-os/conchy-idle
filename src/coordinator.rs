@@ -347,7 +347,7 @@ mod tests {
 
         let marker = dir.path().join("lock-ready");
         let script = format!(
-            "while [ $# -gt 0 ] && [ \"$1\" != \"--ready-fd\" ]; do shift; done; fd=\"$2\"; sleep 0.05; touch {}; printf 'READY=1\\n' >&\"$fd\"; eval \"exec $fd>&-\"; sleep 5",
+            "while [ $# -gt 0 ] && [ \"$1\" != \"--ready-fd\" ]; do shift; done; fd=\"$2\"; sleep 0.05; touch {}; printf 'READY=1\\n' > \"/proc/self/fd/$fd\"; sleep 5",
             marker.display()
         );
         let locker =
