@@ -41,6 +41,8 @@ pub struct Coordinator {
     monitors_off: bool,
     local_inhibited: bool,
     wayland: Option<WaylandIdleHandle>,
+    suspend_to_hibernate_at: Option<std::time::Instant>,
+    rtcwake_program: String,
 }
 
 impl Coordinator {
@@ -56,7 +58,37 @@ impl Coordinator {
             monitors_off: false,
             local_inhibited: false,
             wayland: setup.wayland,
+            suspend_to_hibernate_at: None,
+            rtcwake_program: "rtcwake".to_string(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_rtcwake_program_for_test(&mut self, program: impl Into<String>) {
+        self.rtcwake_program = program.into();
+    }
+
+    fn arm_rtcwake(&self, delay_secs: u64) -> bool {
+        match std::process::Command::new(&self.rtcwake_program)
+            .args(["-m", "no", "-s", &delay_secs.to_string()])
+            .status()
+        {
+            Ok(s) if s.success() => true,
+            Ok(s) => {
+                warn!("rtcwake fallback arm exited with {s}");
+                false
+            }
+            Err(err) => {
+                warn!("failed to launch {}: {err:#}", self.rtcwake_program);
+                false
+            }
+        }
+    }
+
+    fn disarm_rtcwake(&self) {
+        let _ = std::process::Command::new(&self.rtcwake_program)
+            .args(["-m", "disable"])
+            .status();
     }
 
     pub fn active_wayland_config(&self) -> IdleConfig {
@@ -66,6 +98,7 @@ impl Coordinator {
                 screen_off_secs: 0,
                 suspend_secs: 0,
                 suspend_on_battery_only: self.config.suspend_on_battery_only,
+                hibernate_delay_secs: self.config.hibernate_delay_secs,
             }
         } else {
             self.config.clone()
@@ -130,8 +163,35 @@ impl Coordinator {
                     warn!("pre-suspend idle lock failed: {err:#}");
                 }
                 if let Some(login1) = &self.login1 {
+                    let delay = self.config.hibernate_delay_secs;
+                    if delay > 0 {
+                        match login1.can_suspend_then_hibernate().await.as_deref() {
+                            Ok("yes") => {
+                                info!("requesting elogind SuspendThenHibernate");
+                                if let Err(err) = login1.suspend_then_hibernate(true).await {
+                                    warn!("login1.SuspendThenHibernate failed: {err:#}");
+                                }
+                                return;
+                            }
+                            other => {
+                                let can_hib =
+                                    matches!(login1.can_hibernate().await.as_deref(), Ok("yes"));
+                                if can_hib && self.arm_rtcwake(delay) {
+                                    info!(
+                                        "elogind SuspendThenHibernate unavailable ({other:?}); armed rtcwake fallback for {delay}s"
+                                    );
+                                    self.suspend_to_hibernate_at = Some(
+                                        std::time::Instant::now()
+                                            + std::time::Duration::from_secs(delay),
+                                    );
+                                }
+                            }
+                        }
+                    }
                     if let Err(err) = login1.suspend(true).await {
                         warn!("login1.Suspend failed: {err:#}");
+                        self.suspend_to_hibernate_at = None;
+                        self.disarm_rtcwake();
                     }
                 } else {
                     warn!("cannot suspend: org.freedesktop.login1 client unavailable");
@@ -154,6 +214,19 @@ impl Coordinator {
             if self.monitors_off {
                 self.monitors_off = false;
                 let _ = self.ipc.power_on_monitors().await;
+            }
+            if let Some(deadline) = self.suspend_to_hibernate_at.take() {
+                self.disarm_rtcwake();
+                if std::time::Instant::now() >= deadline {
+                    info!("rtcwake hibernate deadline reached; requesting Hibernate");
+                    if let Some(login1) = &self.login1
+                        && let Err(err) = login1.hibernate(true).await
+                    {
+                        warn!("login1.Hibernate failed after rtcwake: {err:#}");
+                    }
+                    return;
+                }
+                info!("resumed before hibernate delay elapsed; pending hibernate cancelled");
             }
             if let Some(login1) = &self.login1 {
                 match login1.inhibit_sleep().await {
@@ -261,6 +334,10 @@ mod tests {
 
     struct TestLogin1 {
         suspends: Arc<Mutex<usize>>,
+        suspends_then_hibernate: Arc<Mutex<usize>>,
+        hibernates: Arc<Mutex<usize>>,
+        can_sth: &'static str,
+        can_hib: &'static str,
         pipe_peer_rx: Arc<Mutex<Option<std::os::unix::io::OwnedFd>>>,
     }
 
@@ -281,6 +358,22 @@ mod tests {
 
         fn suspend(&self, _interactive: bool) {
             *self.suspends.lock().unwrap() += 1;
+        }
+
+        fn can_suspend_then_hibernate(&self) -> &'static str {
+            self.can_sth
+        }
+
+        fn can_hibernate(&self) -> &'static str {
+            self.can_hib
+        }
+
+        fn suspend_then_hibernate(&self, _interactive: bool) {
+            *self.suspends_then_hibernate.lock().unwrap() += 1;
+        }
+
+        fn hibernate(&self, _interactive: bool) {
+            *self.hibernates.lock().unwrap() += 1;
         }
 
         #[zbus(signal)]
@@ -320,6 +413,8 @@ mod tests {
         s1.set_nonblocking(true).unwrap();
         s2.set_nonblocking(true).unwrap();
         let suspends = Arc::new(Mutex::new(0usize));
+        let suspends_then_hibernate = Arc::new(Mutex::new(0usize));
+        let hibernates = Arc::new(Mutex::new(0usize));
         let peer_rx = Arc::new(Mutex::new(None));
         let guid = Guid::generate();
         let (srv_res, cli_res) = tokio::join!(
@@ -331,6 +426,10 @@ mod tests {
                     "/org/freedesktop/login1",
                     TestLogin1 {
                         suspends: suspends.clone(),
+                        suspends_then_hibernate: suspends_then_hibernate.clone(),
+                        hibernates: hibernates.clone(),
+                        can_sth: "na",
+                        can_hib: "yes",
                         pipe_peer_rx: peer_rx.clone(),
                     },
                 )
@@ -390,6 +489,89 @@ mod tests {
 
         // Prevent hanging background mock server or locker child.
         coord.locker.terminate_for_test();
+        let _ = srv_conn;
+    }
+
+    #[tokio::test]
+    async fn rtcwake_fallback_transitions_to_hibernate_after_delay() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let power_dir = dir.path().join("power_supply");
+        std::fs::create_dir_all(&power_dir).unwrap();
+        let sock_path = dir.path().join("wm.sock");
+
+        let rtc_log = dir.path().join("rtcwake.log");
+        let rtc_script = dir.path().join("fake-rtcwake");
+        std::fs::write(
+            &rtc_script,
+            format!("#!/bin/sh\necho \"$*\" >> {}\n", rtc_log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&rtc_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (s1, s2) = UnixStream::pair().unwrap();
+        s1.set_nonblocking(true).unwrap();
+        s2.set_nonblocking(true).unwrap();
+        let suspends = Arc::new(Mutex::new(0usize));
+        let sth = Arc::new(Mutex::new(0usize));
+        let hibs = Arc::new(Mutex::new(0usize));
+        let peer_rx = Arc::new(Mutex::new(None));
+        let guid = Guid::generate();
+        let (srv_res, cli_res) = tokio::join!(
+            zbus::connection::Builder::unix_stream(TokioUnixStream::from_std(s1).unwrap())
+                .server(guid)
+                .unwrap()
+                .p2p()
+                .serve_at(
+                    "/org/freedesktop/login1",
+                    TestLogin1 {
+                        suspends: suspends.clone(),
+                        suspends_then_hibernate: sth.clone(),
+                        hibernates: hibs.clone(),
+                        can_sth: "na",
+                        can_hib: "yes",
+                        pipe_peer_rx: peer_rx.clone(),
+                    },
+                )
+                .unwrap()
+                .build(),
+            zbus::connection::Builder::unix_stream(TokioUnixStream::from_std(s2).unwrap())
+                .p2p()
+                .build(),
+        );
+        let srv_conn = srv_res.unwrap();
+        let cli_conn = cli_res.unwrap();
+        let login1 = Login1Client::from_connection(&cli_conn).await.unwrap();
+
+        let cfg = IdleConfig {
+            lock_secs: 0,
+            suspend_on_battery_only: false,
+            hibernate_delay_secs: 1,
+            ..IdleConfig::default()
+        };
+
+        let mut coord = Coordinator::new(CoordinatorSetup {
+            config: cfg,
+            custom_config: None,
+            power_supply_dir: power_dir,
+            locker: LockerManager::with_command("true", vec![]),
+            ipc: CompositorIpc::with_socket(sock_path),
+            login1: Some(login1),
+            sleep_inhibitor: None,
+            wayland: None,
+        });
+        coord.set_rtcwake_program_for_test(rtc_script.to_str().unwrap());
+
+        coord
+            .handle_idle_event(IdleEvent::Idled(Stage::Suspend))
+            .await;
+        assert_eq!(*suspends.lock().unwrap(), 1);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        coord.handle_prepare_for_sleep(false).await;
+        assert_eq!(*hibs.lock().unwrap(), 1);
+        let rtc_txt = std::fs::read_to_string(&rtc_log).unwrap();
+        assert!(rtc_txt.contains("-m no -s 1"));
+        assert!(rtc_txt.contains("-m disable"));
         let _ = srv_conn;
     }
 }

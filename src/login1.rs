@@ -64,6 +64,42 @@ impl Login1Client {
         Ok(())
     }
 
+    /// Queries whether `org.freedesktop.login1.Manager.SuspendThenHibernate` is supported.
+    pub async fn can_suspend_then_hibernate(&self) -> Result<String> {
+        self.proxy
+            .call("CanSuspendThenHibernate", &())
+            .await
+            .context("org.freedesktop.login1.Manager.CanSuspendThenHibernate failed")
+    }
+
+    /// Queries whether `org.freedesktop.login1.Manager.Hibernate` is supported.
+    pub async fn can_hibernate(&self) -> Result<String> {
+        self.proxy
+            .call("CanHibernate", &())
+            .await
+            .context("org.freedesktop.login1.Manager.CanHibernate failed")
+    }
+
+    /// Requests suspend followed by hibernation via `org.freedesktop.login1.Manager`.
+    pub async fn suspend_then_hibernate(&self, interactive: bool) -> Result<()> {
+        let _: () = self
+            .proxy
+            .call("SuspendThenHibernate", &(interactive,))
+            .await
+            .context("org.freedesktop.login1.Manager.SuspendThenHibernate failed")?;
+        Ok(())
+    }
+
+    /// Requests immediate hibernation via `org.freedesktop.login1.Manager.Hibernate`.
+    pub async fn hibernate(&self, interactive: bool) -> Result<()> {
+        let _: () = self
+            .proxy
+            .call("Hibernate", &(interactive,))
+            .await
+            .context("org.freedesktop.login1.Manager.Hibernate failed")?;
+        Ok(())
+    }
+
     /// Subscribes to `PrepareForSleep(before_sleep: bool)` signals.
     pub async fn subscribe_prepare_for_sleep(&self) -> Result<PrepareForSleepStream> {
         let stream = self
@@ -132,6 +168,22 @@ mod tests {
             self.suspended.lock().unwrap().push(interactive);
         }
 
+        fn can_suspend_then_hibernate(&self) -> &'static str {
+            "yes"
+        }
+
+        fn can_hibernate(&self) -> &'static str {
+            "yes"
+        }
+
+        fn suspend_then_hibernate(&self, interactive: bool) {
+            self.suspended.lock().unwrap().push(interactive);
+        }
+
+        fn hibernate(&self, interactive: bool) {
+            self.suspended.lock().unwrap().push(interactive);
+        }
+
         #[zbus(signal)]
         async fn prepare_for_sleep(
             emitter: &SignalEmitter<'_>,
@@ -194,6 +246,10 @@ mod tests {
         assert_eq!(sleep_stream.next_event().await, Some(false));
 
         client.suspend(true).await.unwrap();
-        assert_eq!(*suspended.lock().unwrap(), vec![true]);
+        assert_eq!(client.can_suspend_then_hibernate().await.unwrap(), "yes");
+        assert_eq!(client.can_hibernate().await.unwrap(), "yes");
+        client.suspend_then_hibernate(true).await.unwrap();
+        client.hibernate(true).await.unwrap();
+        assert_eq!(*suspended.lock().unwrap(), vec![true, true, true]);
     }
 }
