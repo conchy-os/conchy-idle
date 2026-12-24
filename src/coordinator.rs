@@ -291,11 +291,8 @@ impl Coordinator {
                         }
                     }
                 }
-                res = inhibit_rx.changed() => {
-                    if res.is_ok() {
-                        let val = *inhibit_rx.borrow_and_update();
-                        self.handle_inhibit_change(val);
-                    }
+                inhibited = next_inhibit(&mut inhibit_rx) => {
+                    self.handle_inhibit_change(inhibited);
                 }
                 Some(()) = reload_rx.recv() => {
                     self.reload_config();
@@ -311,6 +308,15 @@ impl Coordinator {
             }
         }
     }
+}
+
+// The compositor normally owns ScreenSaver. A closed fallback channel
+// must never make the coordinator's select loop continuously ready.
+async fn next_inhibit(rx: &mut watch::Receiver<bool>) -> bool {
+    if rx.changed().await.is_err() {
+        return std::future::pending().await;
+    }
+    *rx.borrow_and_update()
 }
 
 async fn next_sleep(stream: &mut Option<PrepareForSleepStream>) -> Option<bool> {
@@ -331,6 +337,15 @@ mod tests {
     use zbus::Guid;
     use zbus::interface;
     use zbus::object_server::SignalEmitter;
+
+    #[tokio::test]
+    async fn closed_inhibitor_does_not_spin() {
+        let (tx, mut rx) = watch::channel(false);
+        tx.send(true).unwrap();
+        drop(tx);
+        assert!(next_inhibit(&mut rx).await);
+        assert!(futures_util::poll!(Box::pin(next_inhibit(&mut rx))).is_pending());
+    }
 
     struct TestLogin1 {
         suspends: Arc<Mutex<usize>>,
