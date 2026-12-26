@@ -337,6 +337,7 @@ dependencies = [
  "kdl",
  "libc",
  "notify 8.2.2",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

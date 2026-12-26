@@ -1,9 +1,12 @@
 //! `conchy-idle` CLI entry point.
 
+mod agents;
 mod config;
+mod control;
 mod coordinator;
 mod lock;
 mod login1;
+mod modes;
 mod power;
 mod screensaver;
 mod wayland;
@@ -31,6 +34,11 @@ struct Cli {
     /// Override path to session.kdl.
     #[arg(short, long, value_name = "PATH")]
     config: Option<PathBuf>,
+    /// status | profile auto|laptop|desktop | agent start [MINUTES] | agent stop |
+    /// agent extend | agent auto on|off | agent lock on|off | agent limit MINUTES |
+    /// agent select all|ID... | agent hold TOKEN | agent release TOKEN
+    #[arg(value_name = "COMMAND")]
+    command: Vec<String>,
 }
 
 #[tokio::main]
@@ -42,6 +50,15 @@ async fn main() -> ExitCode {
         .init();
 
     let cli = Cli::parse();
+    if !cli.command.is_empty() {
+        return match control::client(&cli.command).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("conchy-idle: {e:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let cfg = match load_idle_config(cli.config.as_deref()) {
         Ok(c) => c,
         Err(err) => {

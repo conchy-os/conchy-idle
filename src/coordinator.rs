@@ -1,7 +1,9 @@
 //! Main event coordinator uniting Wayland idle timers, D-Bus inhibitors,
 //! monitor DPMS IPC, battery policy, and elogind `PrepareForSleep` pre-lock.
 
-use std::path::PathBuf;
+use crate::control;
+use crate::modes::{self, Hardware, Modes, now};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use conchy_config::schema::session::IdleConfig;
@@ -41,8 +43,11 @@ pub struct Coordinator {
     monitors_off: bool,
     local_inhibited: bool,
     wayland: Option<WaylandIdleHandle>,
-    suspend_to_hibernate_at: Option<std::time::Instant>,
+    suspend_to_hibernate_at: Option<u64>,
     rtcwake_program: String,
+    modes: Modes,
+    lid_inhibitor: Option<OwnedFd>,
+    preparing: bool,
 }
 
 impl Coordinator {
@@ -60,6 +65,9 @@ impl Coordinator {
             wayland: setup.wayland,
             suspend_to_hibernate_at: None,
             rtcwake_program: "rtcwake".to_string(),
+            modes: Modes::default(),
+            lid_inhibitor: None,
+            preparing: false,
         }
     }
 
@@ -119,6 +127,10 @@ impl Coordinator {
                     debug!("ignoring lock idle while local ScreenSaver inhibit is active");
                     return;
                 }
+                if self.modes.prevent_lock() {
+                    self.modes.lock_due = true;
+                    return;
+                }
                 info!("idle lock threshold reached");
                 if let Err(err) = self.locker.lock_and_wait_ready(LOCK_READY_TIMEOUT).await {
                     warn!("failed to lock screen on idle: {err:#}");
@@ -150,59 +162,75 @@ impl Coordinator {
                     debug!("ignoring suspend idle while local ScreenSaver inhibit is active");
                     return;
                 }
-                if self.config.suspend_on_battery_only && !is_on_battery(&self.power_supply_dir) {
+                if self.modes.guard.active() {
+                    self.modes.sleep_due = true;
+                    return;
+                }
+                if self.config.suspend_on_battery_only
+                    && !self.modes.desktop()
+                    && !is_on_battery(&self.power_supply_dir)
+                {
                     debug!(
                         "skipping idle suspend because AC mains is online or no battery present"
                     );
                     return;
                 }
                 info!("idle suspend threshold reached");
-                if self.config.lock_secs > 0
-                    && let Err(err) = self.locker.lock_and_wait_ready(LOCK_READY_TIMEOUT).await
-                {
-                    warn!("pre-suspend idle lock failed: {err:#}");
-                }
-                if let Some(login1) = &self.login1 {
-                    let delay = self.config.hibernate_delay_secs;
-                    if delay > 0 {
-                        match login1.can_suspend_then_hibernate().await.as_deref() {
-                            Ok("yes") => {
-                                info!("requesting elogind SuspendThenHibernate");
-                                if let Err(err) = login1.suspend_then_hibernate(true).await {
-                                    warn!("login1.SuspendThenHibernate failed: {err:#}");
-                                }
-                                return;
-                            }
-                            other => {
-                                let can_hib =
-                                    matches!(login1.can_hibernate().await.as_deref(), Ok("yes"));
-                                if can_hib && self.arm_rtcwake(delay) {
-                                    info!(
-                                        "elogind SuspendThenHibernate unavailable ({other:?}); armed rtcwake fallback for {delay}s"
-                                    );
-                                    self.suspend_to_hibernate_at = Some(
-                                        std::time::Instant::now()
-                                            + std::time::Duration::from_secs(delay),
-                                    );
-                                }
-                            }
+                self.sleep().await;
+            }
+            IdleEvent::Resumed(Stage::Lock) => self.modes.lock_due = false,
+            IdleEvent::Resumed(Stage::Suspend) => self.modes.sleep_due = false,
+        }
+    }
+
+    async fn sleep(&mut self) {
+        if self.preparing {
+            return;
+        }
+        self.modes.sleep_due = false;
+        self.modes.lock_due = false;
+        if self.config.lock_secs > 0
+            && let Err(err) = self.locker.lock_and_wait_ready(LOCK_READY_TIMEOUT).await
+        {
+            warn!("pre-suspend idle lock failed: {err:#}");
+        }
+        if let Some(login1) = &self.login1 {
+            let delay = self.config.hibernate_delay_secs;
+            if delay > 0 {
+                match login1.can_suspend_then_hibernate().await.as_deref() {
+                    Ok("yes") => {
+                        info!("requesting elogind SuspendThenHibernate");
+                        if let Err(err) = login1.suspend_then_hibernate(true).await {
+                            warn!("login1.SuspendThenHibernate failed: {err:#}");
+                        }
+                        return;
+                    }
+                    other => {
+                        let can_hib = matches!(login1.can_hibernate().await.as_deref(), Ok("yes"));
+                        if can_hib && self.arm_rtcwake(delay) {
+                            info!(
+                                "elogind SuspendThenHibernate unavailable ({other:?}); armed rtcwake fallback for {delay}s"
+                            );
+                            self.suspend_to_hibernate_at = Some(now().saturating_add(delay));
                         }
                     }
-                    if let Err(err) = login1.suspend(true).await {
-                        warn!("login1.Suspend failed: {err:#}");
-                        self.suspend_to_hibernate_at = None;
-                        self.disarm_rtcwake();
-                    }
-                } else {
-                    warn!("cannot suspend: org.freedesktop.login1 client unavailable");
                 }
             }
-            IdleEvent::Resumed(Stage::Lock | Stage::Suspend) => {}
+            if let Err(err) = login1.suspend(true).await {
+                warn!("login1.Suspend failed: {err:#}");
+                self.suspend_to_hibernate_at = None;
+                self.disarm_rtcwake();
+            }
+        } else {
+            warn!("cannot suspend: org.freedesktop.login1 client unavailable");
         }
     }
 
     pub async fn handle_prepare_for_sleep(&mut self, before_sleep: bool) {
+        self.preparing = before_sleep;
         if before_sleep {
+            self.modes.lock_due = false;
+            self.modes.sleep_due = false;
             info!("PrepareForSleep(true): locking session before releasing sleep delay inhibitor");
             if let Err(err) = self.locker.lock_and_wait_ready(LOCK_READY_TIMEOUT).await {
                 warn!("pre-sleep lock failed: {err:#}");
@@ -217,7 +245,7 @@ impl Coordinator {
             }
             if let Some(deadline) = self.suspend_to_hibernate_at.take() {
                 self.disarm_rtcwake();
-                if std::time::Instant::now() >= deadline {
+                if now() >= deadline {
                     info!("rtcwake hibernate deadline reached; requesting Hibernate");
                     if let Some(login1) = &self.login1
                         && let Err(err) = login1.hibernate(true).await
@@ -243,6 +271,8 @@ impl Coordinator {
         }
         info!("fallback ScreenSaver inhibit changed -> {inhibited}");
         self.local_inhibited = inhibited;
+        self.modes.lock_due = false;
+        self.modes.sleep_due = false;
         self.apply_wayland_config();
     }
 
@@ -250,11 +280,91 @@ impl Coordinator {
         match load_idle_config(self.custom_config.as_deref()) {
             Ok(new_cfg) if new_cfg != self.config => {
                 info!("reloaded idle config: {new_cfg:?}");
+                self.modes.lock_due = false;
+                self.modes.sleep_due = false;
                 self.config = new_cfg;
                 self.apply_wayland_config();
             }
             Ok(_) => {}
             Err(err) => warn!("failed to reload session.kdl idle settings: {err:#}"),
+        }
+    }
+
+    async fn hardware(&mut self) {
+        let mut hw = Hardware::detect(
+            &self.power_supply_dir,
+            Path::new("/sys/class/drm"),
+            Path::new("/proc/acpi/button/lid"),
+        );
+        if hw.closed.is_none()
+            && let Some(client) = &self.login1
+        {
+            hw.closed = client.lid_closed().await;
+        }
+        let was_desktop = self.modes.desktop();
+        self.modes.hw = hw;
+        if was_desktop != self.modes.desktop() {
+            info!("desktop mode: {}", self.modes.desktop());
+        }
+        if hw.closed.is_none() {
+            self.lid_inhibitor = None;
+        } else if self.lid_inhibitor.is_none()
+            && let Some(client) = &self.login1
+        {
+            match client.inhibit_lid().await {
+                Ok(fd) => self.lid_inhibitor = Some(fd),
+                Err(err) => warn!("lid inhibitor unavailable: {err:#}"),
+            }
+        }
+        self.modes.lid_managed = self.lid_inhibitor.is_some();
+    }
+
+    async fn policy_tick(&mut self, time: u64) {
+        if self.preparing {
+            return;
+        }
+        self.hardware().await;
+        let ended = self.modes.expire(time);
+        if ended {
+            notify("Agent Mode ended", "Time limit or critical battery");
+        }
+        if let Some(deadline) = self.modes.guard.deadline
+            && deadline <= time + 600
+            && !self.modes.guard.warned
+        {
+            self.modes.guard.warned = true;
+            notify("Agent Mode", "10 minutes left · Open ;power to extend");
+        }
+        if self.modes.hw.critical
+            && ended
+            && let Some(client) = &self.login1
+        {
+            if let Err(e) = self.locker.lock_and_wait_ready(LOCK_READY_TIMEOUT).await {
+                warn!("critical battery pre-lock: {e:#}");
+            }
+            if let Err(e) = client.hibernate(false).await {
+                warn!("critical battery hibernate: {e:#}");
+                if let Err(e) = client.suspend(false).await {
+                    warn!("critical battery suspend: {e:#}");
+                }
+            }
+            return;
+        }
+        if self.modes.lid_due(time) {
+            info!("lid closed without a protected workload or desktop");
+            self.sleep().await;
+            return;
+        }
+        // Wayland emits a single Idled event at each threshold. Replay overdue
+        // actions only if no matching Resumed event has since arrived.
+        if self.modes.lock_due && !self.modes.prevent_lock() {
+            self.modes.lock_due = false;
+            self.handle_idle_event(IdleEvent::Idled(Stage::Lock)).await;
+        }
+        if self.modes.sleep_due && !self.modes.guard.active() {
+            self.modes.sleep_due = false;
+            self.handle_idle_event(IdleEvent::Idled(Stage::Suspend))
+                .await;
         }
     }
 
@@ -271,8 +381,39 @@ impl Coordinator {
         let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .expect("failed to register SIGTERM handler");
 
+        self.modes = Modes::load();
+        let mut requests = match control::listen().await {
+            Ok(rx) => rx,
+            Err(e) => {
+                warn!("mode controls unavailable: {e:#}");
+                mpsc::channel(1).1
+            }
+        };
+        let (monitor, mut samples) = modes::watch_agents();
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        self.hardware().await;
         loop {
+            let enabled = self.modes.monitor(now());
+            monitor.send_if_modified(|old| {
+                let changed = *old != enabled;
+                *old = enabled;
+                changed
+            });
             tokio::select! {
+                _ = tick.tick() => self.policy_tick(now()).await,
+                Some(req) = requests.recv() => {
+                    let time = now();
+                    let active = self.modes.guard.active();
+                    let result = self.modes.command(&req.command, time).unwrap_or_else(|err| serde_json::json!({"error":err.to_string()}));
+                    if active != self.modes.guard.active() { agent_notice(&self.modes); }
+                    let _ = req.reply.send(result);
+                }
+                Ok(()) = samples.changed() => {
+                    let active = self.modes.guard.active();
+                    self.modes.sample(now(), samples.borrow_and_update().clone());
+                    if active != self.modes.guard.active() { agent_notice(&self.modes); }
+                }
                 ev = wl_events.recv() => {
                     match ev {
                         Some(ev) => self.handle_idle_event(ev).await,
@@ -307,6 +448,29 @@ impl Coordinator {
                 }
             }
         }
+    }
+}
+
+fn notify(title: &'static str, text: &'static str) {
+    tokio::task::spawn_blocking(move || {
+        let _ = std::process::Command::new("notify-send")
+            .args(["-a", "Conchy", title, text])
+            .status();
+    });
+}
+
+fn agent_notice(modes: &Modes) {
+    if modes.guard.active() {
+        notify(
+            "Agent Mode",
+            if modes.prevent_lock() {
+                "Automatic lock and sleep paused"
+            } else {
+                "Automatic sleep paused"
+            },
+        );
+    } else {
+        notify("Agent Mode", "Normal power policy restored");
     }
 }
 
@@ -443,7 +607,7 @@ mod tests {
                         suspends: suspends.clone(),
                         suspends_then_hibernate: suspends_then_hibernate.clone(),
                         hibernates: hibernates.clone(),
-                        can_sth: "na",
+                        can_sth: "yes",
                         can_hib: "yes",
                         pipe_peer_rx: peer_rx.clone(),
                     },
@@ -484,7 +648,17 @@ mod tests {
             .await;
         assert_eq!(*suspends.lock().unwrap(), 0);
 
-        // Switch to battery -> ScreenOff & Resume & Suspend work.
+        // Even with a dock, Agent Mode suppresses auto lock/sleep but not DPMS.
+        coord.modes.hw.ac = true;
+        coord.modes.hw.external = 1;
+        coord.modes.guard.start(0, 60);
+        coord.handle_idle_event(IdleEvent::Idled(Stage::Lock)).await;
+        coord
+            .handle_idle_event(IdleEvent::Idled(Stage::Suspend))
+            .await;
+        assert!(coord.modes.sleep_due && coord.modes.lock_due);
+        assert!(!marker.exists());
+        assert_eq!(*suspends_then_hibernate.lock().unwrap(), 0);
         coord
             .handle_idle_event(IdleEvent::Idled(Stage::ScreenOff))
             .await;
@@ -492,6 +666,14 @@ mod tests {
             .handle_idle_event(IdleEvent::Resumed(Stage::ScreenOff))
             .await;
         assert_eq!(ipc_log.lock().unwrap().len(), 2);
+
+        coord
+            .handle_idle_event(IdleEvent::Resumed(Stage::Lock))
+            .await;
+        coord
+            .handle_idle_event(IdleEvent::Resumed(Stage::Suspend))
+            .await;
+        assert!(!coord.modes.sleep_due && !coord.modes.lock_due);
 
         // PrepareForSleep(true) must wait until locker writes READY=1 before releasing inhibitor.
         coord.handle_prepare_for_sleep(true).await;
@@ -501,6 +683,12 @@ mod tests {
         // PrepareForSleep(false) must re-acquire inhibitor cleanly.
         coord.handle_prepare_for_sleep(false).await;
         assert!(coord.sleep_inhibitor.is_some());
+
+        coord.modes.guard.stop();
+        coord
+            .handle_idle_event(IdleEvent::Idled(Stage::Suspend))
+            .await;
+        assert_eq!(*suspends_then_hibernate.lock().unwrap(), 1);
 
         // Prevent hanging background mock server or locker child.
         coord.locker.terminate_for_test();

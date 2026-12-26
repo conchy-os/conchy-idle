@@ -54,6 +54,26 @@ impl Login1Client {
         Ok(fd)
     }
 
+    pub async fn lid_closed(&self) -> Option<bool> {
+        self.proxy.get_property("LidClosed").await.ok()
+    }
+
+    /// Take over lid handling only while the session power coordinator is alive.
+    pub async fn inhibit_lid(&self) -> Result<OwnedFd> {
+        self.proxy
+            .call(
+                "Inhibit",
+                &(
+                    "handle-lid-switch",
+                    "conchy-idle",
+                    "External monitors and Agent Mode",
+                    "block",
+                ),
+            )
+            .await
+            .context("cannot take over lid switch")
+    }
+
     /// Requests system suspend via `org.freedesktop.login1.Manager.Suspend`.
     pub async fn suspend(&self, interactive: bool) -> Result<()> {
         let _: () = self
