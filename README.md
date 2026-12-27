@@ -1,6 +1,8 @@
-# conchy-idle
+# Conchy Idle
 
-Idle and power-management daemon for Conchy OS (`conchy-session`).
+Decide when to lock the session, turn off a display or suspend a laptop. Run `conchy-idle status` to inspect the active policy, including whether the service is managing the lid.
+
+[Conchy OS](https://github.com/conchy-os/conchy-os) · [Session](https://github.com/conchy-os/conchy-session) · [Lock screen](https://github.com/conchy-os/conchy-lock) · [Shell](https://github.com/conchy-os/conchy-shell)
 
 ## Features
 - Monitors Wayland user idle state via `ext-idle-notify-v1`.
