@@ -382,7 +382,9 @@ impl Coordinator {
             .expect("failed to register SIGTERM handler");
 
         self.modes = Modes::load();
-        let mut requests = match control::listen().await {
+        self.hardware().await;
+        let (desktop, current) = watch::channel(self.modes.desktop());
+        let mut requests = match control::listen(current).await {
             Ok(rx) => rx,
             Err(e) => {
                 warn!("mode controls unavailable: {e:#}");
@@ -392,8 +394,13 @@ impl Coordinator {
         let (monitor, mut samples) = modes::watch_agents();
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        self.hardware().await;
         loop {
+            desktop.send_if_modified(|previous| {
+                let mode = self.modes.desktop();
+                let changed = *previous != mode;
+                *previous = mode;
+                changed
+            });
             let enabled = self.modes.monitor(now());
             monitor.send_if_modified(|old| {
                 let changed = *old != enabled;

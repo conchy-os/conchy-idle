@@ -16,6 +16,11 @@ The service exposes the same controls through `conchy-idle`. Without arguments
 the program runs the session daemon. Commands use a private socket at
 `$XDG_RUNTIME_DIR/conchy-idle.sock` and return a JSON status snapshot.
 
+VPNx can subscribe to the effective Desktop Mode over the same private
+socket. Send `watch-desktop` followed by a newline to receive one JSON line
+such as `{"desktop":true}` immediately and on each change. The subscription
+does not request agent inspection.
+
 ### Lid policy
 
 - `conchy-idle profile auto` uses Desktop when mains power and at least one external
